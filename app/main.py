@@ -1,25 +1,19 @@
 """serving-stack: the FastAPI service (week 2, CPU, tiny model).
 
-This is the starter. GET /health is done for you and works as soon as the model
-loads: treat it as the worked example. Your job is the two routes marked TODO.
-Correctness before speed. The model runs on CPU this week; do not add a GPU.
-
-Run it:
-    uvicorn main:app --host 0.0.0.0 --port 8000
-
-Model: Qwen/Qwen2.5-0.5B-Instruct (about 0.5B params; loads on CPU in seconds
-once cached). The first ever load downloads weights; the prep-week verify-env
-pass pre-seeded the Hugging Face cache, so a cached load is fast.
+Includes full OpenAI-compatible non-streaming and streaming support.
 """
 from __future__ import annotations
 
+import json
 import os
+import threading
 import time
 import uuid
 
 import torch
 from fastapi import FastAPI
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from fastapi.responses import StreamingResponse
+from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 
 from schemas import (
     ChatCompletionRequest,
@@ -46,7 +40,7 @@ print("model ready")
 
 
 # ---------------------------------------------------------------------------
-# GET /health  -- DONE. This is the worked example. Copy its shape.
+# GET /health
 # ---------------------------------------------------------------------------
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
@@ -55,7 +49,7 @@ def health() -> HealthResponse:
 
 
 # ---------------------------------------------------------------------------
-# GET /v1/models  -- Step 2: Implemented
+# GET /v1/models
 # ---------------------------------------------------------------------------
 @app.get("/v1/models", response_model=ModelList)
 def list_models() -> ModelList:
@@ -70,11 +64,11 @@ def list_models() -> ModelList:
 
 
 # ---------------------------------------------------------------------------
-# POST /v1/chat/completions  -- Step 3: Implemented (non-streaming)
+# POST /v1/chat/completions (Non-Streaming + Streaming)
 # ---------------------------------------------------------------------------
-@app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
-def chat_completions(req: ChatCompletionRequest) -> ChatCompletionResponse:
-    """Run the model over the messages and return an OpenAI-compatible completion."""
+@app.post("/v1/chat/completions")
+def chat_completions(req: ChatCompletionRequest):
+    """Run the model over the messages and return completions (or stream chunks)."""
     # 1. Build the prompt with the chat template
     messages_dict = [m.model_dump() for m in req.messages]
     input_ids = tokenizer.apply_chat_template(
@@ -82,11 +76,77 @@ def chat_completions(req: ChatCompletionRequest) -> ChatCompletionResponse:
         add_generation_prompt=True,
         return_tensors="pt"
     )
-
-    # 2. Count prompt tokens
     prompt_tokens = input_ids.shape[1]
 
-    # 3. Generate (no_grad, do_sample based on temperature > 0)
+    # --- STREAMING PATH ---
+    if req.stream:
+        streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+        gen_kwargs = {
+            "input_ids": input_ids,
+            "streamer": streamer,
+            "max_new_tokens": req.max_tokens if req.max_tokens is not None else 128,
+            "pad_token_id": tokenizer.eos_token_id,
+        }
+        if req.temperature and req.temperature > 0:
+            gen_kwargs["do_sample"] = True
+            gen_kwargs["temperature"] = req.temperature
+        else:
+            gen_kwargs["do_sample"] = False
+
+        thread = threading.Thread(target=model.generate, kwargs=gen_kwargs)
+        thread.start()
+
+        def stream_generator():
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created_time = int(time.time())
+            
+            # Initial chunk with assistant role
+            initial_chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created_time,
+                "model": req.model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": ""},
+                    "finish_reason": None
+                }]
+            }
+            yield f"data: {json.dumps(initial_chunk)}\n\n"
+
+            for new_text in streamer:
+                if new_text:
+                    chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_time,
+                        "model": req.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"content": new_text},
+                            "finish_reason": None
+                        }]
+                    }
+                    yield f"data: {json.dumps(chunk)}\n\n"
+
+            # Final chunk
+            final_chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created_time,
+                "model": req.model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop"
+                }]
+            }
+            yield f"data: {json.dumps(final_chunk)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(stream_generator(), media_type="text/event-stream")
+
+    # --- NON-STREAMING PATH ---
     gen_kwargs = {
         "max_new_tokens": req.max_tokens if req.max_tokens is not None else 128,
         "pad_token_id": tokenizer.eos_token_id,
@@ -100,20 +160,12 @@ def chat_completions(req: ChatCompletionRequest) -> ChatCompletionResponse:
     with torch.no_grad():
         out = model.generate(input_ids, **gen_kwargs)
 
-    # 4. Extract completion tokens and count them
     new_tokens = out[0][prompt_tokens:]
     completion_tokens = len(new_tokens)
-
-    # 5. Decode only the new tokens
     text = tokenizer.decode(new_tokens, skip_special_tokens=True)
 
-    # 6. Determine finish reason
-    if req.max_tokens is not None and completion_tokens >= req.max_tokens:
-        finish_reason = "length"
-    else:
-        finish_reason = "stop"
+    finish_reason = "length" if (req.max_tokens is not None and completion_tokens >= req.max_tokens) else "stop"
 
-    # 7. Assemble and return the ChatCompletionResponse
     choice = Choice(
         index=0,
         message=ResponseMessage(role="assistant", content=text),

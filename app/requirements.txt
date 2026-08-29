@@ -1,6 +1,6 @@
 # DELIBERATELY UNPINNED. Writing the pins in is step 1 of the lab.
 #
-# Open ../../../PINS.md, find the "serving service (weeks 2, tier 0 CPU path)"
+# Open ../../../../PINS.md, find the "serving service (weeks 2, tier 0 CPU path)"
 # table, and put the version next to every package below BEFORE you install.
 #
 # Do not skip this and install as-is. An unpinned install resolves to whatever
@@ -14,11 +14,11 @@
 # ON COLAB: delete the torch line rather than pinning it. Colab ships torch
 # preinstalled and installing a second one breaks the runtime. Pin it locally.
 
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-pydantic==2.10.4
-transformers==4.46.3
-torch==2.5.1
-accelerate==1.2.1
-openai==1.58.1
-httpx==0.28.1
+fastapi
+uvicorn[standard]
+pydantic
+transformers
+torch
+accelerate
+openai
+httpx
